@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1';
+const VERSION = '2.0';
 const W = 1000, H = 1414; // tamaño interno de cada hoja
 const COLORES = ['#1c2333', '#1f5fd1', '#d12f2f', '#1d8a4b', '#8b3fc4', '#e07b00'];
 const LIBRE = { id: 'libre', nombre: 'Apuntes libres', color: '#8a8f9c' };
@@ -9,10 +9,13 @@ const app = document.getElementById('app'), dlg = document.getElementById('dlg')
 let db;
 function abrirDB() {
   return new Promise((ok, mal) => {
-    const r = indexedDB.open('apuntesU', 1);
-    r.onupgradeneeded = () => {
-      r.result.createObjectStore('materias', { keyPath: 'id' });
-      r.result.createObjectStore('apuntes', { keyPath: 'id' });
+    const r = indexedDB.open('apuntesU', 2);
+    r.onupgradeneeded = e => {
+      if (e.oldVersion < 1) {
+        r.result.createObjectStore('materias', { keyPath: 'id' });
+        r.result.createObjectStore('apuntes', { keyPath: 'id' });
+      }
+      r.result.createObjectStore('audio', { keyPath: 'id' }); // trozos de las grabaciones
     };
     r.onsuccess = () => ok(r.result);
     r.onerror = () => mal(r.error);
@@ -75,7 +78,7 @@ async function inicio() {
     ${viejas.length ? '<h2>Semestres anteriores (archivadas)</h2><div class="rejilla">' + viejas.map(tarjeta).join('') + '</div>' : ''}
     <h2>Respaldo</h2>
     <button id="exportar">Guardar respaldo</button> <button id="importar">Restaurar respaldo</button>
-    <p class="vacio">Todo se guarda solo en esta tablet. Haz un respaldo cada semana. Versión ${VERSION}</p></main>`;
+    <p class="vacio">Todo se guarda solo en esta tablet. Haz un respaldo cada semana (guarda apuntes y transcripciones, no los audios). Versión ${VERSION}</p></main>`;
   app.querySelector('#btnHoy').onclick = elegirMateria;
   app.querySelector('#nueva').onclick = () => editarMateria();
   app.querySelectorAll('[data-m]').forEach(b => b.onclick = () => ir('m/' + b.dataset.m));
@@ -122,12 +125,12 @@ async function verMateria(id) {
   const lista = (await todos('apuntes')).filter(a => a.materiaId === id).sort((a, b) => b.creado - a.creado);
   app.innerHTML = cabecera(m.nombre, true) + `<main>
     <button class="pri grande" id="nuevo">＋ Nuevo apunte</button>
-    ${lista.map(a => `<div class="fila"><button data-a="${a.id}"><b>${esc(a.titulo || 'Sin título')}</b><br>${fechaLarga(a.fecha)} · ${a.paginas.length} pág.</button><button data-x="${a.id}">🗑</button></div>`).join('') || '<p class="vacio">Todavía no hay apuntes.</p>'}
+    ${lista.map(a => `<div class="fila"><button data-a="${a.id}"><b>${esc(a.titulo || 'Sin título')}</b><br>${fechaLarga(a.fecha)} · ${a.paginas.length} pág.${a.grabaciones?.length ? ' · 🎙 ' + a.grabaciones.length : ''}</button><button data-x="${a.id}">🗑</button></div>`).join('') || '<p class="vacio">Todavía no hay apuntes.</p>'}
     ${id === 'libre' ? '' : `<h2>Materia</h2><button id="editar">Editar datos</button> <button id="archivar">${m.archivada ? 'Volver a activar' : 'Archivar'}</button> <button id="borrar">Eliminar</button>`}</main>`;
   ponerAtras();
   app.querySelector('#nuevo').onclick = async () => ir('a/' + (await nuevoApunte(id)).id);
   app.querySelectorAll('[data-a]').forEach(b => b.onclick = () => ir('a/' + b.dataset.a));
-  app.querySelectorAll('[data-x]').forEach(b => b.onclick = () => confirmar('¿Eliminar este apunte? No se puede recuperar.', async () => { await quitar('apuntes', b.dataset.x); pintar(); }));
+  app.querySelectorAll('[data-x]').forEach(b => b.onclick = () => confirmar('¿Eliminar este apunte? No se puede recuperar.', async () => { await eliminarApunte(b.dataset.x); pintar(); }));
   if (id === 'libre') return;
   app.querySelector('#editar').onclick = () => editarMateria(m);
   app.querySelector('#archivar').onclick = async () => { await guardar('materias', { ...m, archivada: !m.archivada }); ir(''); };
@@ -160,6 +163,142 @@ document.getElementById('fResp').onchange = async e => {
   } catch { aviso('Ese archivo no es un respaldo válido'); }
 };
 
+/* ---------- grabaciones ---------- */
+const LIMITE = 29 * 60 + 55; // un poco menos de 30 min, para el plan gratis de TurboScribe
+let R = null, iniciando = false; // grabación en curso
+const rango = id => IDBKeyRange.bound(id + '_', id + '_\uffff');
+const trozosDe = id => tx('audio', 'readonly', s => s.getAll(rango(id)));
+const borrarAudio = id => tx('audio', 'readwrite', s => s.delete(rango(id)));
+const reloj = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+async function conApunte(id, fn) {
+  const abierto = E && E.apunte.id === id;
+  const a = abierto ? E.apunte : await leer('apuntes', id);
+  if (!a) return;
+  a.grabaciones = a.grabaciones || [];
+  fn(a);
+  await guardar('apuntes', a);
+  marcarGrabar();
+}
+async function grabar() {
+  if (R) return detener();
+  if (iniciando || !E) return;
+  iniciando = true;
+  const apunteId = E.apunte.id;
+  let flujo;
+  try {
+    flujo = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    const mime = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(flujo, { mimeType: mime, audioBitsPerSecond: 48000 });
+    const m = await materia((await leer('apuntes', apunteId))?.materiaId || E.apunte.materiaId);
+    const d = new Date(), dia = d.toLocaleDateString('es-PA', { weekday: 'long' });
+    const hora = String(d.getHours()).padStart(2, '0') + 'h' + String(d.getMinutes()).padStart(2, '0');
+    const g = { id: uid(), mime: rec.mimeType || mime, seg: 0, hayAudio: true, transcripcion: '' };
+    await conApunte(apunteId, a => {
+      g.nombre = `${m.nombre} ${dia} ${hoy()} ${hora} parte ${a.grabaciones.length + 1}`.replace(/[^\p{L}\p{N} ._-]/gu, ' ');
+      a.grabaciones.push(g);
+    });
+    const yo = R = { rec, apunteId, id: g.id, inicio: Date.now(), materia: m.nombre, n: 0, cola: Promise.resolve() };
+    rec.ondataavailable = e => {
+      if (e.data.size) {
+        const trozo = { id: g.id + '_' + String(yo.n++).padStart(5, '0'), datos: e.data };
+        yo.cola = yo.cola.then(() => guardar('audio', trozo)).catch(() => { aviso('No se pudo guardar el audio. Revisa el espacio.'); detener(); });
+      }
+      revisarTiempo();
+    };
+    rec.onstop = async () => {
+      flujo.getTracks().forEach(t => t.stop());
+      clearInterval(yo.reloj); yo.pantalla?.release().catch(() => {});
+      if (R === yo) R = null;
+      await yo.cola;
+      const seg = Math.min(LIMITE, Math.round((Date.now() - yo.inicio) / 1000));
+      await conApunte(apunteId, a => { const x = a.grabaciones.find(x => x.id === g.id); if (x) x.seg = seg; });
+      document.getElementById('grabando')?.remove();
+      aviso(seg >= LIMITE ? 'Se cumplieron los 30 minutos. Toca Grabar para seguir.' : 'Grabación guardada');
+      if (seg >= LIMITE) navigator.vibrate?.([300, 150, 300]);
+    };
+    flujo.getAudioTracks()[0].onended = () => { detener(); aviso('El micrófono se cortó. La grabación se guardó.'); };
+    rec.start(5000);
+    yo.reloj = setInterval(revisarTiempo, 1000);
+    despierta();
+    revisarTiempo();
+  } catch (err) {
+    flujo?.getTracks().forEach(t => t.stop());
+    aviso(err?.name === 'NotAllowedError' ? 'Permite el micrófono para poder grabar' : 'No se pudo iniciar la grabación');
+  } finally { iniciando = false; }
+}
+function detener() { if (R && R.rec.state !== 'inactive') R.rec.stop(); }
+function revisarTiempo() {
+  if (!R) return;
+  const s = (Date.now() - R.inicio) / 1000;
+  if (s >= LIMITE) return detener();
+  let p = document.getElementById('grabando');
+  if (!p) { p = document.createElement('button'); p.id = 'grabando'; p.onclick = detener; document.body.append(p); }
+  p.textContent = `🔴 ${R.materia} ${reloj(s)} · Detener`;
+  marcarGrabar();
+}
+async function despierta() { // mantiene la pantalla encendida mientras graba
+  try { if (R) R.pantalla = await navigator.wakeLock?.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) despierta(); });
+function marcarGrabar() {
+  const b = document.getElementById('grabar'), l = document.getElementById('verGrab');
+  if (b) b.textContent = R ? '⏹ Detener' : '🎙 Grabar';
+  if (l && E) l.textContent = `📄 Grabaciones (${(E.apunte.grabaciones || []).length})`;
+}
+
+async function archivoDe(g) {
+  const t = await trozosDe(g.id);
+  if (!t.length) return null;
+  const tipo = g.mime.split(';')[0];
+  return new File(t.map(x => x.datos), g.nombre + (tipo === 'audio/mp4' ? '.m4a' : '.webm'), { type: tipo });
+}
+function descargar(f) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function verGrabaciones() {
+  const id = E.apunte.id;
+  const lista = E.apunte.grabaciones || [];
+  const archivos = await Promise.all(lista.map(g => archivoDe(g)));
+  modal(`<h2>Grabaciones y transcripciones</h2>${lista.map((g, i) => {
+    const activa = R?.id === g.id;
+    return `<section data-g="${g.id}"><b>${esc(g.nombre)}</b><br><small>${activa ? 'Grabando ahora' : archivos[i] ? (g.seg ? reloj(g.seg) + ' · ' : '') + (archivos[i].size / 1048576).toFixed(1) + ' MB' : 'Sin audio'}</small>
+      ${!activa && archivos[i] ? `<div class="acciones"><button data-q="oir">▶ Escuchar</button><button data-q="bajar">⬇ Descargar</button><button data-q="borrar">Borrar audio</button></div>` : ''}
+      <textarea placeholder="Pega aquí la transcripción">${esc(g.transcripcion)}</textarea>
+      ${!activa ? '<button data-q="quitar">Eliminar todo (audio y texto)</button>' : ''}</section>`;
+  }).join('') || '<p class="vacio">Todavía no hay grabaciones en este apunte.</p>'}
+    <div class="botones"><button id="sinAudio">＋ Transcripción sin audio</button><button class="pri" data-cerrar>Listo</button></div>`);
+  dlg.querySelector('#sinAudio').onclick = async () => {
+    await conApunte(id, a => a.grabaciones.push({ id: uid(), nombre: `Transcripción ${a.grabaciones.length + 1}`, mime: '', seg: 0, hayAudio: false, transcripcion: '' }));
+    verGrabaciones();
+  };
+  dlg.querySelectorAll('section').forEach((sec, i) => {
+    const g = lista[i];
+    sec.querySelector('textarea').oninput = e => { g.transcripcion = e.target.value; E.sucio = true; clearTimeout(E.t); E.t = setTimeout(salvarYa, 500); };
+    sec.querySelectorAll('[data-q]').forEach(b => b.onclick = async () => {
+      const q = b.dataset.q;
+      if (q === 'bajar') { descargar(archivos[i]); aviso('Audio guardado en Descargas'); }
+      else if (q === 'oir') {
+        const au = document.createElement('audio');
+        au.controls = true; au.autoplay = true; au.src = URL.createObjectURL(archivos[i]);
+        b.replaceWith(au);
+      } else if (q === 'borrar') confirmar('¿Borrar el audio? La transcripción se conserva.', async () => {
+        await borrarAudio(g.id); await conApunte(id, () => { g.hayAudio = false; }); verGrabaciones();
+      });
+      else confirmar('¿Eliminar esta grabación y su transcripción?', async () => {
+        await borrarAudio(g.id); await conApunte(id, a => { a.grabaciones = a.grabaciones.filter(x => x.id !== g.id); }); verGrabaciones();
+      });
+    });
+  });
+}
+async function eliminarApunte(id) {
+  if (R?.apunteId === id) detener();
+  const a = await leer('apuntes', id);
+  for (const g of a?.grabaciones || []) await borrarAudio(g.id);
+  await quitar('apuntes', id);
+}
+
 /* ---------- editor ---------- */
 let E = null; // estado del apunte abierto
 const pref = { herr: 'lapiz', color: COLORES[0], grosor: 3, dedo: false };
@@ -187,7 +326,7 @@ async function editor(id) {
   const m = await materia(apunte.materiaId);
   E = { apunte, pag: 0, hist: [], zoom: 1, sel: null, imgs: new Map(), sucio: false };
   const bh = (h, t) => `<button data-h="${h}">${t}</button>`;
-  app.innerHTML = cabecera(m.nombre, true, '<button id="cambiar">Guardar y cambiar materia</button>') + `
+  app.innerHTML = cabecera(m.nombre, true, '<button id="grabar">🎙 Grabar</button><button id="verGrab"></button><button id="cambiar">Guardar y cambiar materia</button>') + `
     <div id="barra">
       ${bh('lapiz', '✏️ Lápiz')}${bh('resaltar', '🖍 Resaltar')}${bh('borrar', '🧽 Borrar')}${bh('texto', '⌨️ Texto')}${bh('mover', '✋ Mover')}
       <button id="imagen">🖼 Imagen</button><span class="sep"></span>
@@ -205,7 +344,10 @@ async function editor(id) {
   const $ = s => app.querySelector(s);
   $('#titulo').value = apunte.titulo;
   $('#titulo').oninput = e => { apunte.titulo = e.target.value; cambiado(); };
-  $('#cambiar').onclick = async () => { await salvarYa(); aviso('Guardado'); elegirMateria(); };
+  $('#grabar').onclick = grabar;
+  $('#verGrab').onclick = verGrabaciones;
+  marcarGrabar();
+  $('#cambiar').onclick = async () => { detener(); await salvarYa(); aviso('Guardado'); elegirMateria(); };
   app.querySelectorAll('[data-h]').forEach(b => b.onclick = () => { pref.herr = b.dataset.h; E.sel = null; dibujarTodo(); });
   app.querySelectorAll('[data-c]').forEach(b => b.onclick = () => {
     pref.color = b.dataset.c;
