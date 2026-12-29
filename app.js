@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.0';
+const VERSION = '1.1';
 const W = 1000, H = 1414; // tamaño interno de cada hoja
 const COLORES = ['#1c2333', '#1f5fd1', '#d12f2f', '#1d8a4b', '#8b3fc4', '#e07b00'];
 const LIBRE = { id: 'libre', nombre: 'Apuntes libres', color: '#8a8f9c' };
@@ -198,7 +198,7 @@ async function editor(id) {
       <button id="dedo">☝️ Dibujar con dedo</button>
       <button id="menos">−</button><button id="mas">＋</button>
     </div>
-    <div id="vista"><div id="hoja"><canvas id="lienzo"></canvas></div></div>
+    <div id="zona"><div id="vista"><div id="hoja"><canvas id="lienzo"></canvas></div></div><div id="riel"><div id="pulgar"></div></div></div>
     <div id="pie"><input id="titulo" placeholder="Título o tema (opcional)" style="padding:10px;border:1px solid #c9d1e0;border-radius:8px">
       <button id="ant">◀</button><span id="num"></span><button id="sig">▶</button><button id="agregar">＋ Página</button><button id="quitarPag">Quitar página</button></div>`;
   ponerAtras();
@@ -230,6 +230,7 @@ async function editor(id) {
     cambiado(); irPagina(Math.min(E.pag, apunte.paginas.length - 1));
   });
   gestos($('#vista'), $('#hoja'));
+  barraLateral($('#vista'), $('#riel'));
   medir();
 }
 function irPagina(n) {
@@ -261,6 +262,24 @@ function medir() {
   E.dpr = Math.min(devicePixelRatio || 1, 2, 4096 / (H * E.k));
   c.width = ancho * E.dpr; c.height = H * E.k * E.dpr;
   dibujarTodo();
+  moverPulgar();
+}
+function moverPulgar() {
+  const v = document.getElementById('vista'), r = document.getElementById('riel'), p = document.getElementById('pulgar');
+  if (!v || !r) return;
+  const alto = Math.max(60, r.clientHeight * Math.min(1, v.clientHeight / v.scrollHeight));
+  p.style.height = alto + 'px';
+  p.style.top = (r.clientHeight - alto) * v.scrollTop / Math.max(1, v.scrollHeight - v.clientHeight) + 'px';
+}
+function barraLateral(v, r) {
+  const ir = e => {
+    const c = r.getBoundingClientRect(), alto = document.getElementById('pulgar').offsetHeight;
+    const u = Math.max(0, Math.min(1, (e.clientY - c.top - alto / 2) / Math.max(1, c.height - alto)));
+    v.scrollTop = u * (v.scrollHeight - v.clientHeight);
+  };
+  r.onpointerdown = e => { r.setPointerCapture(e.pointerId); document.activeElement?.blur(); ir(e); };
+  r.onpointermove = e => { if (r.hasPointerCapture(e.pointerId)) ir(e); };
+  v.onscroll = moverPulgar;
 }
 addEventListener('resize', () => { if (E) medir(); });
 
@@ -378,10 +397,16 @@ function gestos(vista, hoja) {
 
   vista.addEventListener('pointerdown', e => {
     const enTexto = e.target.tagName === 'TEXTAREA';
-    if (e.pointerType === 'touch' && !pref.dedo) {
-      dedos.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, movio: false, caja: enTexto });
-      // con Texto o Mover, un toque sin arrastrar también sirve
-      return;
+    if (e.pointerType === 'touch') {
+      if (act?.pen) return; // la palma apoyada mientras escribe el lápiz
+      if (e.isPrimary) dedos.clear();
+      dedos.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, movio: false, caja: enTexto, dentro: hoja.contains(e.target) });
+      try { vista.setPointerCapture(e.pointerId); } catch {}
+      if (!pref.dedo) return; // un toque sin arrastrar se atiende al levantar el dedo
+      if (dedos.size > 1) { cancelar(); return; }
+    } else {
+      dedos.clear();
+      if (act?.touch) cancelar(); // el lápiz manda sobre el dedo
     }
     if (act) return;
     if (pref.herr === 'texto' && enTexto) return;
@@ -401,11 +426,21 @@ function gestos(vista, hoja) {
     } else if (herr === 'texto') {
       act = { id: e.pointerId, tipo: 'texto', x, y };
     } else mover(e, x, y);
+    if (act) { act.pen = e.pointerType === 'pen'; act.touch = e.pointerType === 'touch'; }
   });
 
+  function cancelar() {
+    if (!act) return;
+    if (act.antes) ponerObjs(act.antes);
+    act = null; E.sel = null; dibujarTodo();
+  }
+
   function borrarEn(x, y) {
-    const n = objs().filter(o => o.t !== 's' || !toca(o, x, y, 12));
-    if (n.length !== objs().length) { ponerObjs(n); act.hubo = true; pintarLienzo(); }
+    const sobre = o => { const l = limites(o); return x >= l.x - 8 && x <= l.x + l.w + 8 && y >= l.y - 8 && y <= l.y + l.h + 8; };
+    const fuera = objs().filter(o => (o.t === 's' && toca(o, x, y, 12)) || (o.t === 't' && sobre(o)));
+    if (!fuera.length) return;
+    ponerObjs(objs().filter(o => !fuera.includes(o))); act.hubo = true;
+    if (fuera.some(o => o.t === 't')) dibujarTodo(); else pintarLienzo();
   }
   function mover(e, x, y) {
     const b = E.sel && limites(E.sel);
@@ -422,9 +457,9 @@ function gestos(vista, hoja) {
 
   vista.addEventListener('pointermove', e => {
     const d = dedos.get(e.pointerId);
-    if (d) {
+    if (d && act?.id !== e.pointerId) {
       if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) > 8) d.movio = true;
-      if (dedos.size === 1 && d.movio) { vista.scrollLeft -= e.clientX - d.x; vista.scrollTop -= e.clientY - d.y; }
+      if (d.movio) { vista.scrollLeft -= (e.clientX - d.x) / dedos.size; vista.scrollTop -= (e.clientY - d.y) / dedos.size; }
       d.x = e.clientX; d.y = e.clientY;
       if (dedos.size === 2) {
         const [a, b] = [...dedos.values()], dist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -462,9 +497,9 @@ function gestos(vista, hoja) {
 
   const fin = e => {
     const d = dedos.get(e.pointerId);
-    if (d) {
-      dedos.delete(e.pointerId); pellizco = 0;
-      if (!d.movio && e.type === 'pointerup' && !d.caja && hoja.contains(e.target)) {
+    if (d) { dedos.delete(e.pointerId); pellizco = 0; }
+    if (d && act?.id !== e.pointerId) {
+      if (!pref.dedo && !d.movio && e.type === 'pointerup' && !d.caja && d.dentro) {
         const [x, y] = punto(e);
         if (pref.herr === 'texto') nuevaCaja(x, y);
         else if (pref.herr === 'mover') { act = null; mover(e, x, y); act = null; }
