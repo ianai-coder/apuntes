@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '5.0';
+const VERSION = '6.0';
 const W = 1000, H = 1414; // tamaño interno de cada hoja
 const COLORES = ['#1c2333', '#1f5fd1', '#d12f2f', '#1d8a4b', '#8b3fc4', '#e07b00'];
 const LIBRE = { id: 'libre', nombre: 'Apuntes libres', color: '#8a8f9c' };
@@ -234,12 +234,10 @@ async function verEventos() {
   const vienen = lista.filter(v => v.fecha >= hoy()), pasados = lista.filter(v => v.fecha < hoy()).reverse();
   app.innerHTML = cabecera('Eventos próximos', true) + menu('eventos') + `<main>
     <button class="pri grande" id="nuevo">＋ Agregar evento</button>
-    <p><button id="pegar">Pegar avisos de Zapia</button></p>
     <div class="rejilla">${vienen.map(v => tarjetaEvento(v, mapa)).join('') || '<p class="vacio">No hay eventos próximos.</p>'}</div>
     ${pasados.length ? '<details><summary>Eventos pasados</summary><div class="rejilla">' + pasados.map(v => tarjetaEvento(v, mapa)).join('') + '</div></details>' : ''}</main>`;
   ponerAtras(); ponerMenu(); tocarEventos(lista);
   app.querySelector('#nuevo').onclick = () => editarEvento();
-  app.querySelector('#pegar').onclick = pegarAvisos;
 }
 
 async function verCalendario(dia) {
@@ -353,69 +351,36 @@ async function archivosDe(a, mapa) {
   const nombre = `${mapa[a.materiaId]?.nombre || 'Materia borrada'} ${a.fecha} ${a.id.slice(-5)}`.replace(/[^\p{L}\p{N} ._-]/gu, ' ');
   const txt = [`APUNTES U. Lo escrito a mano y los dibujos solo se ven en el PDF "${nombre}.pdf".`], paginas = [];
   await escribirApunte(a, mapa, txt, paginas);
+  if (!paginas.length && a.enviado) paginas.push(await dibujarPagina([], a.estilo, 'Apunte sin contenido'));
   const archivos = [new File(['\ufeff' + txt.join('\n')], nombre + '.txt', { type: 'text/plain' })];
   if (paginas.length) archivos.push(crearPDF(paginas, nombre + '.pdf'));
   return archivos;
 }
-async function prepararEnvio(todo) {
-  const cuando = Date.now();
-  const mapa = Object.fromEntries([...await porNombre(), LIBRE].map(m => [m.id, m]));
-  const lista = (await todos('apuntes')).filter(a => tieneAlgo(a) && (todo || pendiente(a))).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.creado - b.creado);
-  const eventos = ordenar(await todos('eventos'));
-  const d = new Date(), base = `Apuntes U ${hoy()} ${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}`;
-  const txt = [`APUNTES U. Enviado el ${fechaLarga(hoy())}.`, `Lo escrito a mano y los dibujos solo se ven en el PDF "${base}.pdf".`], paginas = [];
-  for (const a of lista) await escribirApunte(a, mapa, txt, paginas);
-  if (eventos.length) {
-    txt.push('', '==========', 'EVENTOS GUARDADOS EN LA APP (fecha | evento | materia | profe | día en que se dijo)');
-    for (const v of eventos) txt.push([v.fecha, v.titulo, mapa[v.materiaId]?.nombre || '', v.profe, v.dicho].join(' | ') + (v.nota ? ` (${v.nota})` : ''));
-  }
-  const archivos = [new File(['\ufeff' + txt.join('\n')], base + '.txt', { type: 'text/plain' })];
-  if (paginas.length) archivos.push(crearPDF(paginas, base + '.pdf'));
-  return { archivos, lista, cuando, eventos: eventos.length };
-}
+const porSubir = async () => (await todos('apuntes')).filter(a => (tieneAlgo(a) || a.enviado) && pendiente(a));
 async function verDrive() {
-  const n = (await todos('apuntes')).filter(a => tieneAlgo(a) && pendiente(a)).length;
+  const lista = await porSubir();
+  const mapa = Object.fromEntries([...await porNombre(), LIBRE].map(m => [m.id, m]));
+  const conectado = !!enlace();
   app.innerHTML = cabecera('Sincronizar', true) + menu('drive') + `<main>
-    <p>Apuntes nuevos o cambiados sin enviar: <b>${n}</b></p>
-    <button class="pri grande" id="preparar">1. Preparar archivos</button>
-    <p><button id="prepararTodo">Preparar todo otra vez</button></p>
-    <div id="listo"></div>
-    <p class="vacio">Necesitas internet para subirlos. En el menú de compartir elige Drive, la cuenta de la U y la carpeta Apuntes U / Por ordenar. Los audios no se envían.</p></main>`;
-  app.querySelector('main').insertAdjacentHTML('afterbegin', `<h2>Automático</h2>
-    <p class="vacio" id="estadoSync">${esc(estadoSync || (enlace() ? 'Puente conectado. Se sincroniza solo cuando hay internet.' : 'Sin conectar.'))}</p>
-    <p>${enlace() ? '<button class="pri" id="syncYa">Sincronizar ahora</button> ' : ''}<button id="puente">${enlace() ? 'Cambiar puente' : 'Conectar puente'}</button></p><h2>A mano</h2>`);
-  app.querySelector('#puente').onclick = conectarPuente;
-  if (enlace()) app.querySelector('#syncYa').onclick = () => sincronizar(true);
+    ${conectado ? '<button class="pri grande" id="syncYa">☁️ Sincronizar ahora</button>' : '<button class="pri grande" id="puente">Conectar puente</button>'}
+    <p id="estadoSync">${esc(estadoSync || (conectado ? 'Puente conectado. Se sube solo cuando hay internet.' : 'Sin conectar.'))}</p>
+    <h2>Falta subir: ${lista.length}</h2>
+    ${lista.map(a => `<p>📝 ${esc(mapa[a.materiaId]?.nombre || 'Materia borrada')}, ${a.fecha}${a.titulo ? ': ' + esc(a.titulo) : ''}</p>`).join('') || '<p class="vacio">Todo está en Drive.</p>'}
+    ${conectado ? '<h2>Opciones</h2><button id="todoOtraVez">Volver a subir todo</button> <button id="puente">Cambiar puente</button>' : ''}
+    <p class="vacio">Los archivos quedan en Apuntes U / Por ordenar. Los audios no se suben.</p></main>`;
   ponerAtras(); ponerMenu();
-  const armar = async todo => {
-    const caja = app.querySelector('#listo');
-    caja.textContent = 'Preparando…';
-    try {
-      const p = await prepararEnvio(todo);
-      if (!p.lista.length && !p.eventos) return caja.textContent = 'No hay nada para enviar.';
-      const marcar = async () => {
-        for (const x of p.lista) { const a = await leer('apuntes', x.id); if (a) { a.enviado = p.cuando; await guardar('apuntes', a); } }
-        await verDrive(); aviso('Marcado como enviado');
-      };
-      caja.innerHTML = `<p>${p.archivos.map(f => `${esc(f.name)} (${(f.size / 1048576).toFixed(1)} MB)`).join('<br>')}</p>
-        <button class="pri grande" id="compartir">2. Compartir a Drive</button>
-        <button id="bajarlos">Descargar los archivos</button> <button id="yaSubi">Ya los subí a Drive</button>`;
-      caja.querySelector('#compartir').onclick = async () => {
-        if (!navigator.canShare?.({ files: p.archivos })) return aviso('No se puede compartir aquí. Usa Descargar.');
-        try { await navigator.share({ files: p.archivos }); confirmar('¿Se subieron bien a Drive?', marcar); }
-        catch (e) { if (e.name !== 'AbortError') aviso('No se pudo compartir. Usa Descargar.'); }
-      };
-      caja.querySelector('#bajarlos').onclick = () => { p.archivos.forEach(descargar); aviso('Guardados en Descargas'); };
-      caja.querySelector('#yaSubi').onclick = marcar;
-    } catch { caja.textContent = 'No se pudieron preparar los archivos.'; }
-  };
-  app.querySelector('#preparar').onclick = () => armar(false);
-  app.querySelector('#prepararTodo').onclick = () => armar(true);
+  app.querySelector('#puente').onclick = conectarPuente;
+  if (!conectado) return;
+  app.querySelector('#syncYa').onclick = () => sincronizar(true);
+  app.querySelector('#todoOtraVez').onclick = async () => { await marcarTodoPendiente(); await verDrive(); sincronizar(true); };
+}
+async function marcarTodoPendiente() {
+  for (const a of await todos('apuntes')) if (a.enviado) { a.enviado = 1; await guardar('apuntes', a); }
 }
 
 /* ---------- sincronización automática (puente en tu cuenta de Google) ---------- */
 const enlace = () => { try { return JSON.parse(localStorage.getItem('enlace')) || null; } catch { return null; } };
-let sincronizando = false, ultimaSync = 0, estadoSync = '';
+let sincronizando = false, otraVez = false, ultimaSync = 0, ultimosEventos = 0, estadoSync = '';
 const aBase64 = f => new Promise((ok, mal) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = mal; r.readAsDataURL(f); });
 async function llamar(cfg, cuerpo) {
   const r = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ clave: cfg.clave, ...cuerpo }), signal: AbortSignal.timeout(120000) });
@@ -445,41 +410,56 @@ async function recibirEventos(lista) {
 async function sincronizar(manual) {
   const cfg = enlace();
   if (!cfg) return manual && aviso('Primero conecta el puente');
-  if (sincronizando || (!manual && (R || Date.now() - ultimaSync < 5 * 60000))) return;
-  if (!navigator.onLine) return manual && aviso('No hay internet');
+  if (sincronizando) { // se repite al terminar, para no perder cambios
+    otraVez = true;
+    return manual && aviso('Ya se está sincronizando');
+  }
+  if (!navigator.onLine) return manual && aviso('No hay internet. Se subirá cuando haya.');
   sincronizando = true;
   const decir = t => { estadoSync = t; const e = document.getElementById('estadoSync'); if (e) e.textContent = t; };
+  const hora = () => new Date().toTimeString().slice(0, 5);
   try {
-    decir('Sincronizando…');
     const mapa = Object.fromEntries([...await porNombre(), LIBRE].map(m => [m.id, m]));
-    const lista = (await todos('apuntes')).filter(a => tieneAlgo(a) && pendiente(a));
-    let n = 0;
+    const lista = await porSubir();
+    const subidos = [];
     for (const x of lista) {
-      if (E?.apunte.id === x.id) continue; // el apunte abierto se envía al salir de él
+      if (!manual && E?.apunte.id === x.id) continue; // el apunte abierto se sube al salir de él
+      decir(`Subiendo ${subidos.length + 1} de ${lista.length}…`);
       const cuando = Date.now();
+      const actual = await leer('apuntes', x.id); // la versión más reciente
+      if (!actual) continue;
       const archivos = [];
-      for (const f of await archivosDe(x, mapa)) archivos.push({ nombre: f.name, tipo: f.type, datos: await aBase64(f) });
+      for (const f of await archivosDe(actual, mapa)) archivos.push({ nombre: f.name, tipo: f.type, datos: await aBase64(f) });
       await llamar(cfg, { archivos });
-      const a = await leer('apuntes', x.id);
-      if (a && E?.apunte.id !== a.id) { a.enviado = cuando; await guardar('apuntes', a); }
-      n++;
+      const a = E?.apunte.id === x.id ? E.apunte : await leer('apuntes', x.id);
+      if (a) { a.enviado = cuando; await guardar('apuntes', a); }
+      subidos.push(mapa[actual.materiaId]?.nombre || 'Materia borrada');
     }
-    const r = await llamar(cfg, { eventos: true });
-    await recibirEventos(r.eventos);
+    const tocaEventos = manual || Date.now() - ultimosEventos > 5 * 60000;
+    if (tocaEventos) {
+      const r = await llamar(cfg, { eventos: true });
+      await recibirEventos(r.eventos);
+      ultimosEventos = Date.now();
+    }
+    if (subidos.length || tocaEventos) {
+      decir(`✅ Sincronizado a las ${hora()}. Subidos ahora: ${subidos.length ? subidos.length + ' (' + subidos.join(', ') + ')' : 'ninguno, no había cambios'}.`);
+      const vista = location.hash.slice(1).split('/')[0];
+      if (!dlg.open && ['', 'eventos', 'cal', 'drive'].includes(vista)) await pintar();
+      if (manual) aviso(subidos.length ? `Subido a Drive: ${subidos.length} apunte(s)` : 'Todo estaba al día');
+    }
     ultimaSync = Date.now();
-    decir(`Sincronizado a las ${new Date().toTimeString().slice(0, 5)}: ${n} apunte(s) enviado(s), ${r.eventos.length} evento(s) del calendario.`);
-    const vista = location.hash.slice(1).split('/')[0];
-    if (!dlg.open && ['', 'eventos', 'cal', 'drive'].includes(vista)) await pintar();
-    if (manual) aviso('Sincronizado');
   } catch (e) {
-    ultimaSync = Date.now();
-    decir(e.message === 'clave' ? 'La clave no coincide con la del puente.' : 'No se pudo sincronizar. Se intentará otra vez.');
+    decir(e.message === 'clave' ? '⚠️ La clave no coincide con la del puente.' : `⚠️ No se pudo subir a las ${hora()}. Se intentará otra vez.`);
     if (manual) aviso(estadoSync);
-  } finally { sincronizando = false; }
+  } finally {
+    sincronizando = false;
+    if (otraVez) { otraVez = false; setTimeout(sincronizar, 1000); }
+  }
 }
-addEventListener('online', () => { ultimaSync = 0; sincronizar(); });
+addEventListener('online', () => { ultimosEventos = 0; sincronizar(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) sincronizar(); });
-addEventListener('hashchange', () => setTimeout(sincronizar, 1500));
+addEventListener('hashchange', () => setTimeout(sincronizar, 1000));
+setInterval(() => { if (!document.hidden) sincronizar(); }, 60000);
 function conectarPuente() {
   const c = enlace() || { url: '', clave: '' };
   modal(`<form><h2>Conectar el puente</h2><label>Dirección (termina en /exec)<input name="url" value="${esc(c.url)}" required></label><label>Clave<input name="clave" value="${esc(c.clave)}" required></label>
@@ -494,45 +474,12 @@ function conectarPuente() {
     try {
       await llamar(cfg, {});
       localStorage.setItem('enlace', JSON.stringify(cfg));
-      dlg.close(); aviso('Puente conectado'); ultimaSync = 0; sincronizar(true);
+      dlg.close(); aviso('Puente conectado'); sincronizar(true);
     } catch (err) { aviso(err.message === 'clave' ? 'La clave no coincide' : 'No se pudo conectar. Revisa la dirección y el internet.'); }
   };
 }
 
-/* ---------- pegar avisos de Zapia ---------- */
 const simple = s => String(s || '').normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase();
-function leerAvisos(texto) {
-  const fecha = s => {
-    let m = /^(\d{4})-(\d\d?)-(\d\d?)$/.exec(s), a, me, d;
-    if (m) [, a, me, d] = m;
-    else if ((m = /^(\d\d?)\/(\d\d?)\/(\d{4})$/.exec(s))) [, d, me, a] = m;
-    else return '';
-    const f = `${a}-${me.padStart(2, '0')}-${d.padStart(2, '0')}`, x = new Date(f + 'T12:00Z');
-    return !isNaN(x) && x.toISOString().startsWith(f) ? f : '';
-  };
-  return texto.split('\n').map(l => {
-    const c = l.replace(/^[\s*•>|-]+(?=\S)/, '').replace(/\|\s*$/, '').split(/\t|\|/).map(s => s.replace(/\*/g, '').trim());
-    return { fecha: fecha(c[0] || ''), titulo: c[1], materia: c[2] || '', profe: c[3] || '', dicho: fecha(c[4] || ''), nota: c[5] || '' };
-  }).filter(v => v.fecha && v.titulo);
-}
-function pegarAvisos() {
-  modal(`<h2>Pegar avisos de Zapia</h2><p class="vacio">Una línea por evento:<br>2027-03-15 | Feria científica | Microbiología | Profe | 2027-03-01</p>
-    <textarea id="pegado"></textarea><div class="botones"><button data-cerrar>Cancelar</button><button class="pri" id="agregarAvisos">Agregar</button></div>`);
-  dlg.querySelector('#agregarAvisos').onclick = async () => {
-    const nuevos = leerAvisos(dlg.querySelector('#pegado').value);
-    if (!nuevos.length) return aviso('No encontré líneas con fecha y evento');
-    const materias = await porNombre(), ya = new Set((await todos('eventos')).map(v => v.fecha + simple(v.titulo)));
-    let n = 0;
-    for (const v of nuevos) {
-      if (ya.has(v.fecha + simple(v.titulo))) continue;
-      ya.add(v.fecha + simple(v.titulo));
-      const m = materias.find(m => simple(m.nombre) === simple(v.materia));
-      await guardar('eventos', { id: uid(), titulo: v.titulo, fecha: v.fecha, hora: '', materiaId: m?.id || '', profe: v.profe, dicho: v.dicho, nota: [m ? '' : v.materia, v.nota].filter(Boolean).join(' · ') });
-      n++;
-    }
-    dlg.close(); await pintar(); aviso(`${n} evento(s) agregado(s), ${nuevos.length - n} repetido(s)`);
-  };
-}
 
 /* ---------- respaldo ---------- */
 async function exportar() {
@@ -845,7 +792,11 @@ function barraLateral(v, r) {
   r.onpointermove = e => { if (r.hasPointerCapture(e.pointerId)) ir(e); };
   v.onscroll = moverPulgar;
 }
-addEventListener('resize', () => { if (E) medir(); });
+addEventListener('resize', () => { // solo se redibuja si cambia el ancho (no al salir el teclado)
+  const v = document.getElementById('vista');
+  if (!E || !v) return;
+  if (Math.abs(Math.min(v.clientWidth - 28, 1100) * E.zoom / W - E.k) > .001) medir(); else moverPulgar();
+});
 
 function ctx() {
   const c = document.getElementById('lienzo').getContext('2d');
@@ -911,7 +862,7 @@ function crearCaja(h, o) {
     colocar(d); marco(); cambiado();
   };
   t.onblur = () => {
-    if (!t.value.trim() && objs().includes(d.obj)) {
+    if (E && d.isConnected && !t.value.trim() && objs().includes(d.obj)) {
       ponerObjs(objs().filter(x => x !== d.obj)); if (E.sel === d.obj) E.sel = null;
       d.remove(); marco(); cambiado();
     }
@@ -1208,6 +1159,9 @@ addEventListener('hashchange', () => { if (dlg.open) dlg.close(); pintar(); });
 (async () => {
   db = await abrirDB();
   navigator.storage?.persist?.();
+  if (!localStorage.getItem('resubido6')) { // una sola vez: asegura que Drive tenga lo último
+    await marcarTodoPendiente(); localStorage.setItem('resubido6', '1');
+  }
   await pintar();
   sincronizar();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
